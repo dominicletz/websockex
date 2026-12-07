@@ -15,6 +15,7 @@ defmodule WebSockex.Conn do
 
   defstruct conn_mod: nil,
             host: nil,
+            connect_host: nil,
             port: nil,
             path: nil,
             query: nil,
@@ -47,6 +48,15 @@ defmodule WebSockex.Conn do
   @typedoc """
   Options used when establishing a tcp or ssl connection.
 
+  - `:connect_host` - Hostname or IP address to dial instead of the URL host.
+    The WebSocket `Host` header, TLS server name indication, and TLS hostname
+    verification still use the URL host when that host is a DNS name. An IP
+    literal is not sent as a server name (RFC 6066). _Defaults to `nil`_, which
+    dials the URL host. When `:proxy` is set, the TCP socket is still opened to
+    the proxy; `:connect_host` is the authority in the `CONNECT` request, so the
+    proxy dials that address and does not resolve the URL host. `:inet_family`
+    follows the socket that is opened: `:connect_host` when there is no proxy,
+    and the proxy host when there is one.
   - `:extra_headers` - defines other headers to be send in the opening request.
   - `:insecure` - Disables certificate and hostname verification in an SSL
     connection when `true`. _Defaults to `false`_. By default, the OS trust
@@ -78,7 +88,8 @@ defmodule WebSockex.Conn do
   [public_key]: http://erlang.org/doc/apps/public_key/using_public_key.html
   """
   @type connection_option ::
-          {:extra_headers, [header]}
+          {:connect_host, String.t()}
+          | {:extra_headers, [header]}
           | {:cacerts, [certification]}
           | {:insecure, boolean}
           | {:socket_connect_timeout, non_neg_integer}
@@ -91,6 +102,7 @@ defmodule WebSockex.Conn do
   @type t :: %__MODULE__{
           conn_mod: :gen_tcp | :ssl,
           host: String.t(),
+          connect_host: String.t() | nil,
           port: non_neg_integer,
           path: String.t(),
           query: String.t() | nil,
@@ -107,7 +119,8 @@ defmodule WebSockex.Conn do
   @doc """
   Returns a new `WebSockex.Conn` struct from a uri and options.
 
-  An invalid `:proxy` or `:inet_family` returns `{:error, %WebSockex.ConnError{}}`.
+  An invalid `:proxy`, `:connect_host`, or `:inet_family` returns
+  `{:error, %WebSockex.ConnError{}}`.
   """
   @spec new(url :: String.t() | URI.t(), [connection_option]) ::
           __MODULE__.t() | {:error, %WebSockex.URLError{} | %WebSockex.ConnError{}}
@@ -115,11 +128,14 @@ defmodule WebSockex.Conn do
 
   def new(%URI{} = uri, opts) do
     with {:ok, proxy} <- parse_proxy_option(Keyword.get(opts, :proxy, nil)),
-         {:ok, inet_family} <- resolve_inet_family(dial_host(uri, proxy), opts) do
+         {:ok, connect_host} <- parse_connect_host(Keyword.get(opts, :connect_host)),
+         {:ok, inet_family} <-
+           resolve_inet_family(dial_host(uri, proxy, connect_host), opts) do
       mod = conn_module(uri.scheme)
 
       %WebSockex.Conn{
         host: uri.host,
+        connect_host: connect_host,
         port: uri.port,
         path: uri.path,
         query: uri.query,
@@ -149,8 +165,39 @@ defmodule WebSockex.Conn do
 
   # The family belongs to the socket that is opened. A proxy dials the proxy
   # host; the WebSocket target is only a name in the CONNECT request.
-  defp dial_host(_uri, %{host: host}) when is_binary(host), do: host
-  defp dial_host(%URI{host: host}, _proxy), do: host
+  # Without a proxy, that socket is opened to connect_host when the caller
+  # pinned one, and to the URL host otherwise.
+  defp dial_host(_uri, %{host: host}, _connect_host) when is_binary(host), do: host
+
+  defp dial_host(%URI{}, _proxy, connect_host) when is_binary(connect_host), do: connect_host
+
+  defp dial_host(%URI{host: host}, _proxy, _connect_host), do: host
+
+  defp parse_connect_host(nil), do: {:ok, nil}
+
+  defp parse_connect_host(host) when is_binary(host) and host != "" do
+    case strip_ipv6_brackets(host) do
+      "" -> invalid_connect_host(host)
+      normalized -> {:ok, normalized}
+    end
+  end
+
+  defp parse_connect_host(other), do: invalid_connect_host(other)
+
+  defp invalid_connect_host(host) do
+    {:error, %WebSockex.ConnError{original: {:invalid_connect_host, host}}}
+  end
+
+  # URI.parse stores IPv6 literals without brackets. Accept either form so a
+  # pinned address selects the same family as the same address in a URL.
+  defp strip_ipv6_brackets("[" <> rest) do
+    case String.trim_trailing(rest, "]") do
+      ^rest -> "[" <> rest
+      inner -> inner
+    end
+  end
+
+  defp strip_ipv6_brackets(host), do: host
 
   defp resolve_inet_family(host, opts) do
     case Keyword.fetch(opts, :inet_family) do
@@ -326,7 +373,7 @@ defmodule WebSockex.Conn do
   # Non-proxy TCP connection
   def open_socket(%{conn_mod: :gen_tcp} = conn) do
     case :gen_tcp.connect(
-           parse_host(conn.host),
+           parse_host(socket_host(conn)),
            conn.port,
            socket_connection_options(conn),
            conn.socket_connect_timeout
@@ -342,9 +389,10 @@ defmodule WebSockex.Conn do
   # Non-proxy SSL connection
   def open_socket(%{conn_mod: :ssl} = conn) do
     with {:ok, options} <- ssl_connection_options(conn),
+         options = pin_server_name(options, conn),
          {:ok, socket} <-
            :ssl.connect(
-             parse_host(conn.host),
+             parse_host(socket_host(conn)),
              conn.port,
              options,
              conn.socket_connect_timeout
@@ -400,9 +448,25 @@ defmodule WebSockex.Conn do
 
   defp ip_literal?(host), do: literal_family(host) != nil
 
+  # :ssl.connect uses its Host argument for SNI and for hostname verification.
+  # That argument is the dial address, so a pinned connect_host would replace
+  # the URL host. server_name_indication keeps both on the URL host. An option
+  # the caller already set is left alone.
+  defp pin_server_name(options, %{connect_host: host} = conn) when is_binary(host) do
+    ensure_server_name_indication(options, conn.host)
+  end
+
+  defp pin_server_name(options, _conn), do: options
+
+  # Address the connection is made to. With a proxy this is the CONNECT target;
+  # the proxy socket itself is opened to the proxy host. Without a proxy this
+  # is the TCP or TLS peer. The URL host stays on the WebSocket Host header.
+  defp socket_host(%{connect_host: host}) when is_binary(host), do: host
+  defp socket_host(%{host: host}), do: host
+
   # Send HTTP CONNECT request to proxy
   defp send_connect_request(socket, conn) do
-    host_port = connect_authority(conn.host, conn.port)
+    host_port = connect_authority(socket_host(conn), conn.port)
 
     request = [
       "CONNECT #{host_port} HTTP/1.1\r\n",
