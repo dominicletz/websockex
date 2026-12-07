@@ -67,7 +67,7 @@ defmodule WebSockex.Mixfile do
       name: :websockex,
       licenses: ["MIT"],
       maintainers: ["Dominic Letz"],
-      links: %{"GitHub" => "https://github.com/witchtails/websockex_wt"}
+      links: %{"GitHub" => "https://github.com/dominicletz/websockex"}
     }
   end
 
