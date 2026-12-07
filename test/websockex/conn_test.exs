@@ -182,8 +182,10 @@ defmodule WebSockex.ConnTest do
       uri = %{context.uri | host: "127.0.0.1"}
       conn = WebSockex.Conn.new(uri, cacerts: WebSockex.TestServer.cacerts())
 
-      assert {:error, %WebSockex.ConnError{original: {:tls_alert, {:bad_certificate, _}}}} =
+      assert {:error, %WebSockex.ConnError{original: {:tls_alert, {_alert, detail}}}} =
                WebSockex.Conn.open_socket(conn)
+
+      assert to_string(detail) =~ "hostname_check_failed"
     end
 
     test "open_socket with supplied cacerts", context do
