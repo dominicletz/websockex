@@ -34,7 +34,7 @@ Add `websockex` to your list of dependencies in `mix.exs`:
 
 ```elixir
 def deps do
-  [{:websockex, "~> 0.5.1"}]
+  [{:websockex, "~> 0.5.2"}]
 end
 ```
 
@@ -262,4 +262,4 @@ iex> EchoClient.echo(pid, "Hi")
 ```
 
 [special_process]: http://erlang.org/doc/design_principles/spec_proc.html
-[docs]: https://hexdocs.pm/websockex_wt
+[docs]: https://hexdocs.pm/websockex

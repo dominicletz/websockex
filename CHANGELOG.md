@@ -1,9 +1,29 @@
-## In-Tree
+## 0.5.2
 ### Breaking Changes
 - TLS peer and hostname verification is on by default for `wss://` connections.
   Pass `insecure: true` to restore the old behavior. On OTP older than 25 without
   `:castore`, callers must pass `cacerts:` or `ssl_options:`. Fixes [#1](https://github.com/dominicletz/websockex/issues/1).
-- Requires Elixir version 1.7+ due to changes in Stacktrace
+
+### Enhancements
+- Added `WebSockex.close_output/3` for half-close WebSocket support, sending a
+  close frame while continuing to receive incoming frames (#145).
+- Added HTTP CONNECT proxy support via the `:proxy` connection option (URL
+  string or config map with optional basic auth) for both `ws://` and `wss://`
+  connections (#148).
+- Added `:inet_family` connection option (`:inet` or `:inet6`) for IPv6
+  dialing, automatic family selection for IP literals, and bracketed IPv6
+  literals in the `Host` header (#149).
+- Added `:connect_host` connection option to dial a specific host or IP while
+  preserving the URL host for the `Host` header, TLS SNI, and certificate
+  verification (#150).
+- Added `:castore` as an optional dependency for CA trust store fallback when
+  `:public_key.cacerts_get/0` is unavailable (#144).
+
+### Bug Fixes
+- Pin size variables in bitstring matches for Elixir 1.19/1.20 compatibility
+  (#142, #143, #144).
+- Updated test certificates with `subjectAltName` for OTP 29 compatibility
+  (#144).
 
 ## 0.4.3
 ### Enhancements
