@@ -555,6 +555,35 @@ defmodule WebSockex.ConnTest do
     assert ipv6_proxy.inet_family == :inet6
   end
 
+  test "inet_family follows connect_host rather than the URL host" do
+    assert WebSockex.Conn.new("ws://[::1]:9/ws", connect_host: "127.0.0.1").inet_family == :inet
+    assert WebSockex.Conn.new("ws://127.0.0.1:9/ws", connect_host: "::1").inet_family == :inet6
+    assert WebSockex.Conn.new("ws://127.0.0.1:9/ws", connect_host: "[::1]").inet_family == :inet6
+
+    assert WebSockex.Conn.new("ws://[::1]:9/ws", connect_host: "example.com").inet_family ==
+             :inet
+
+    pinned =
+      WebSockex.Conn.new("ws://example.com/ws",
+        connect_host: "pinned.example",
+        inet_family: :inet6
+      )
+
+    assert pinned.inet_family == :inet6
+    assert pinned.connect_host == "pinned.example"
+  end
+
+  test "inet_family still follows the proxy when connect_host is set" do
+    conn =
+      WebSockex.Conn.new("ws://example.com/ws",
+        connect_host: "::1",
+        proxy: "http://127.0.0.1:8080"
+      )
+
+    assert conn.inet_family == :inet
+    assert conn.connect_host == "::1"
+  end
+
   test "invalid inet_family is an error" do
     assert {:error, %WebSockex.ConnError{original: {:invalid_inet_family, :inet4}}} =
              WebSockex.Conn.new("ws://example.com/ws", inet_family: :inet4)
@@ -573,6 +602,12 @@ defmodule WebSockex.ConnTest do
     assert {:error, %WebSockex.ConnError{original: {:inet_family_mismatch, :inet6, :inet}}} =
              WebSockex.Conn.new("ws://[::1]:9/ws",
                proxy: "http://127.0.0.1:8080",
+               inet_family: :inet6
+             )
+
+    assert {:error, %WebSockex.ConnError{original: {:inet_family_mismatch, :inet6, :inet}}} =
+             WebSockex.Conn.new("ws://example.com/ws",
+               connect_host: "127.0.0.1",
                inet_family: :inet6
              )
   end
@@ -671,6 +706,230 @@ defmodule WebSockex.ConnTest do
   test "wss through a proxy sends a hostname as SNI" do
     assert {:ok, hello} = client_hello_via_proxy("wss://example.com/ws")
     assert hello =~ "example.com"
+  end
+
+  describe "connect_host" do
+    test "invalid connect_host is an error" do
+      assert {:error, %WebSockex.ConnError{original: {:invalid_connect_host, ""}}} =
+               WebSockex.Conn.new("ws://example.com/ws", connect_host: "")
+
+      assert {:error, %WebSockex.ConnError{original: {:invalid_connect_host, ~c"127.0.0.1"}}} =
+               WebSockex.Conn.new("ws://example.com/ws", connect_host: ~c"127.0.0.1")
+
+      assert {:error, %WebSockex.ConnError{original: {:invalid_connect_host, :loopback}}} =
+               WebSockex.Conn.new("ws://example.com/ws", connect_host: :loopback)
+    end
+
+    test "does not dial the URL host when the option is omitted" do
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      on_exit(fn -> :gen_tcp.close(listen) end)
+      {:ok, port} = :inet.port(listen)
+      parent = self()
+
+      spawn_link(fn ->
+        send(parent, {:accept, :gen_tcp.accept(listen, 1_000)})
+      end)
+
+      conn =
+        WebSockex.Conn.new("ws://websockex.invalid:#{port}/ws", socket_connect_timeout: 1_000)
+
+      assert {:error, %WebSockex.ConnError{original: :nxdomain}} =
+               WebSockex.Conn.open_socket(conn)
+
+      assert_receive {:accept, {:error, :timeout}}, 1_500
+    end
+
+    test "opens the socket to connect_host and keeps the URL host in the Host header" do
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      on_exit(fn -> :gen_tcp.close(listen) end)
+      {:ok, port} = :inet.port(listen)
+      parent = self()
+
+      spawn_link(fn ->
+        {:ok, socket} = :gen_tcp.accept(listen)
+        :ok = :gen_tcp.controlling_process(socket, parent)
+        send(parent, {:accepted, socket})
+      end)
+
+      conn =
+        WebSockex.Conn.new("ws://websockex.invalid:#{port}/ws", connect_host: "127.0.0.1")
+
+      assert conn.connect_host == "127.0.0.1"
+      assert {:ok, conn} = WebSockex.Conn.open_socket(conn)
+      assert_receive {:accepted, socket}
+
+      {:ok, request} = WebSockex.Conn.build_request(conn, "pants")
+      :ok = WebSockex.Conn.socket_send(conn, request)
+      assert {:ok, received} = :gen_tcp.recv(socket, 0, 1_000)
+      assert received =~ "\r\nHost: websockex.invalid:#{port}\r\n"
+
+      WebSockex.Conn.close_socket(conn)
+      :gen_tcp.close(socket)
+    end
+
+    test "asks a proxy to dial connect_host and keeps the URL host on the handshake" do
+      parent = self()
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, packet: 0, ip: {127, 0, 0, 1}])
+      on_exit(fn -> :gen_tcp.close(listen) end)
+      {:ok, proxy_port} = :inet.port(listen)
+
+      spawn_link(fn ->
+        {:ok, socket} = :gen_tcp.accept(listen)
+        {:ok, connect_request} = recv_headers(socket)
+        :ok = :gen_tcp.send(socket, "HTTP/1.1 200 Connection Established\r\n\r\n")
+        {:ok, handshake} = recv_headers(socket)
+        send(parent, {:proxied, connect_request, handshake})
+        :gen_tcp.close(socket)
+      end)
+
+      conn =
+        WebSockex.Conn.new("ws://websockex.invalid:9/ws",
+          connect_host: "::1",
+          proxy: %{host: "127.0.0.1", port: proxy_port}
+        )
+
+      assert conn.inet_family == :inet
+      assert {:ok, conn} = WebSockex.Conn.open_socket(conn)
+      {:ok, request} = WebSockex.Conn.build_request(conn, "pants")
+      :ok = WebSockex.Conn.socket_send(conn, request)
+
+      assert_receive {:proxied, connect_request, handshake}
+      assert connect_request =~ "CONNECT [::1]:9 HTTP/1.1"
+      refute connect_request =~ "websockex.invalid"
+      assert handshake =~ "\r\nHost: websockex.invalid:9\r\n"
+      WebSockex.Conn.close_socket(conn)
+    end
+  end
+
+  describe "connect_host over TLS" do
+    setup do
+      {:ok, listen} =
+        :ssl.listen(0, [
+          :binary,
+          active: false,
+          ip: {127, 0, 0, 1},
+          certfile: Path.join([__DIR__, "..", "support", "priv", "websockex.cer"]),
+          keyfile: Path.join([__DIR__, "..", "support", "priv", "websockex.key"])
+        ])
+
+      on_exit(fn -> :ssl.close(listen) end)
+      {:ok, {_address, port}} = :ssl.sockname(listen)
+      [listen: listen, port: port]
+    end
+
+    test "sends the URL host as the TLS server name", %{listen: listen, port: port} do
+      parent = self()
+
+      spawn_link(fn ->
+        result =
+          with {:ok, socket} <- :ssl.transport_accept(listen, 2_000),
+               {:ok, socket} <- :ssl.handshake(socket, 2_000),
+               :ok <- :ssl.controlling_process(socket, parent) do
+            {:ok, socket, :ssl.connection_information(socket, [:sni_hostname])}
+          end
+
+        send(parent, {:tls, result})
+      end)
+
+      conn =
+        WebSockex.Conn.new("wss://websockex.invalid:#{port}/ws",
+          connect_host: "127.0.0.1",
+          insecure: true
+        )
+
+      assert {:ok, conn} = WebSockex.Conn.open_socket(conn)
+      assert_receive {:tls, {:ok, socket, info}}
+      assert info == {:ok, [sni_hostname: ~c"websockex.invalid"]}
+
+      {:ok, request} = WebSockex.Conn.build_request(conn, "pants")
+      :ok = WebSockex.Conn.socket_send(conn, request)
+      assert {:ok, received} = :ssl.recv(socket, 0, 1_000)
+      assert received =~ "\r\nHost: websockex.invalid:#{port}\r\n"
+      WebSockex.Conn.close_socket(conn)
+      :ssl.close(socket)
+    end
+
+    test "verifies the certificate against the URL host", %{listen: listen, port: port} do
+      parent = self()
+
+      spawn_link(fn ->
+        result =
+          with {:ok, socket} <- :ssl.transport_accept(listen, 2_000),
+               {:ok, socket} <- :ssl.handshake(socket) do
+            :ssl.close(socket)
+            :ok
+          end
+
+        send(parent, {:tls, result})
+      end)
+
+      conn =
+        WebSockex.Conn.new("wss://localhost:#{port}/ws",
+          connect_host: "127.0.0.1",
+          cacerts: WebSockex.TestServer.cacerts()
+        )
+
+      assert {:ok, conn} = WebSockex.Conn.open_socket(conn)
+      assert_receive {:tls, :ok}
+      WebSockex.Conn.close_socket(conn)
+    end
+
+    test "rejects a URL host that does not match the certificate", %{listen: listen, port: port} do
+      parent = self()
+
+      spawn_link(fn ->
+        result =
+          with {:ok, socket} <- :ssl.transport_accept(listen, 2_000),
+               {:ok, socket} <- :ssl.handshake(socket, 2_000) do
+            :ssl.close(socket)
+            :ok
+          end
+
+        send(parent, {:tls, result})
+      end)
+
+      conn =
+        WebSockex.Conn.new("wss://websockex.invalid:#{port}/ws",
+          connect_host: "127.0.0.1",
+          cacerts: WebSockex.TestServer.cacerts()
+        )
+
+      assert {:error, %WebSockex.ConnError{original: {:tls_alert, {_alert, detail}}}} =
+               WebSockex.Conn.open_socket(conn)
+
+      assert to_string(detail) =~ "hostname_check_failed"
+      assert_receive {:tls, result}, 2_000
+      refute result == {:error, :timeout}
+    end
+
+    test "keeps a caller-supplied server name", %{listen: listen, port: port} do
+      parent = self()
+
+      spawn_link(fn ->
+        result =
+          with {:ok, socket} <- :ssl.transport_accept(listen, 2_000),
+               {:ok, socket} <- :ssl.handshake(socket, 2_000) do
+            info = :ssl.connection_information(socket, [:sni_hostname])
+            :ssl.close(socket)
+            {:ok, info}
+          end
+
+        send(parent, {:tls, result})
+      end)
+
+      conn =
+        WebSockex.Conn.new("wss://websockex.invalid:#{port}/ws",
+          connect_host: "127.0.0.1",
+          ssl_options: [
+            verify: :verify_none,
+            server_name_indication: ~c"other.example"
+          ]
+        )
+
+      assert {:ok, _conn} = WebSockex.Conn.open_socket(conn)
+      assert_receive {:tls, {:ok, info}}
+      assert info == {:ok, [sni_hostname: ~c"other.example"]}
+    end
   end
 
   test "controlling_process", %{conn: conn} do

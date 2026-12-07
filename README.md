@@ -59,6 +59,21 @@ An IPv4 or IPv6 literal selects its own family, so `ws://[::1]:8080/ws` does not
 need the option. With an HTTP CONNECT proxy, the family is the one used to reach
 the proxy. An IPv6 target reached through an IPv4 proxy keeps the default.
 
+## Dialing a specific address
+
+WebSockex dials the host in the URL. Pass `connect_host:` to open the socket to
+a different host or IP, for example one the caller already resolved and checked.
+The WebSocket `Host` header, TLS server name, and certificate check still use
+the host from the URL.
+
+```elixir
+WebSockex.start_link("wss://example.com/ws", MyClient, %{}, connect_host: "203.0.113.10")
+```
+
+Leave the option out and WebSockex dials the URL host. With an HTTP CONNECT
+proxy, the socket is still opened to the proxy, and `connect_host` is the
+address in the `CONNECT` request.
+
 ## Why WebSockex?
 
 WebSockex was conceived after trying other libraries and realizing that I needed something tested, that actually

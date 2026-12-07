@@ -159,6 +159,11 @@ defmodule WebSockexTest do
       assert TestClient.start("ws://127.0.0.1:9/ws", :ok, proxy: "proxy.corp.com:8080") ==
                {:error, %WebSockex.ConnError{original: {:invalid_proxy, "proxy.corp.com:8080"}}}
     end
+
+    test "returns an error with an invalid connect_host" do
+      assert TestClient.start("ws://127.0.0.1:9/ws", :ok, connect_host: ~c"127.0.0.1") ==
+               {:error, %WebSockex.ConnError{original: {:invalid_connect_host, ~c"127.0.0.1"}}}
+    end
   end
 
   describe "start_link" do
@@ -206,6 +211,11 @@ defmodule WebSockexTest do
     test "returns an error with an invalid proxy" do
       assert TestClient.start_link("ws://127.0.0.1:9/ws", :ok, proxy: "proxy.corp.com:8080") ==
                {:error, %WebSockex.ConnError{original: {:invalid_proxy, "proxy.corp.com:8080"}}}
+    end
+
+    test "returns an error with an invalid connect_host" do
+      assert TestClient.start_link("ws://127.0.0.1:9/ws", :ok, connect_host: ~c"127.0.0.1") ==
+               {:error, %WebSockex.ConnError{original: {:invalid_connect_host, ~c"127.0.0.1"}}}
     end
   end
 
