@@ -79,7 +79,7 @@ defmodule WebSockex do
   1.5. Meaning that a child specification could be `{ClientModule, [state]}`.
 
   However, since there is a possibility that you would like to provide a
-  `t:WebSockex.Conn/0` or a url as well as the state, there are two versions of
+  `t:WebSockex.Conn.t/0` or a url as well as the state, there are two versions of
   the `child_spec` function. If you need functionality beyond that it is
   recommended that you override the function or define your own.
 

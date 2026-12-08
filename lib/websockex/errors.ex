@@ -11,7 +11,9 @@ defmodule WebSockex.ApplicationError do
 end
 
 defmodule WebSockex.ConnError do
-  @moduledoc false
+  @moduledoc """
+  Error returned when a connection or socket failure occurs.
+  """
   defexception [:original]
 
   def message(%__MODULE__{original: :nxdomain}),
